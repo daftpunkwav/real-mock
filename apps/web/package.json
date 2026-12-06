@@ -62,7 +62,7 @@
     "undici": "^8.12.2",
     "braces": "^3.0.3",
     "katex": "^0.18.2",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "zod": "^4.6.6",
     "@typescript-eslint/typescript-estree": {
       "minimatch": "^11.0.8"
