@@ -91,7 +91,7 @@ Realtime 测试 patch 所属模块的模块级符号（如 `turn.stt_finish.tran
 
 | Job | 检查 |
 | --- | --- |
-| `backend` | `ruff==0.17.4`（静态检查与格式检查）；`mypy==2.4.1` 检查 `src`（阻塞）；OpenAPI 契约同步（`export_openapi.py` 运行后 `openapi.json` 必须无变化）；pytest 全量回归 + 整包覆盖率门 `--cov=realmock --cov-fail-under=90` |
+| `backend` | `ruff==0.17.6`（静态检查与格式检查）；`mypy==2.4.1` 检查 `src`（阻塞）；OpenAPI 契约同步（`export_openapi.py` 运行后 `openapi.json` 必须无变化）；pytest 全量回归 + 整包覆盖率门 `--cov=realmock --cov-fail-under=90` |
 | `frontend` | `npm ci`；`npx tsc --noEmit`；`npm run lint`；`npm test`（覆盖率阈值由 `vitest.config.mts` 设定）；`npm run build`；`npm run format:check`；i18n 使用审计（幽灵键与死键） |
 
 同一工作流还会在对应区域有改动时运行 `docker` 与 `workflow-lint`，并在每次运行时执行 `repo-hygiene`（editorconfig、大小写冲突、文档中英配对、文档内部链接）。完整 job 表见 [deployment.zh.md](deployment.zh.md)。
