@@ -91,7 +91,7 @@ Tests live in `__tests__/` directories next to the code they cover; the current 
 
 | Job | Checks |
 | --- | --- |
-| `backend` | `ruff==0.17.4` (static check and format check); `mypy==2.4.1` over `src` (blocking); OpenAPI contract sync (`export_openapi.py` must leave `openapi.json` unchanged); pytest full regression with whole-package coverage gate `--cov=realmock --cov-fail-under=90` |
+| `backend` | `ruff==0.17.6` (static check and format check); `mypy==2.4.1` over `src` (blocking); OpenAPI contract sync (`export_openapi.py` must leave `openapi.json` unchanged); pytest full regression with whole-package coverage gate `--cov=realmock --cov-fail-under=90` |
 | `frontend` | `npm ci`; `npx tsc --noEmit`; `npm run lint`; `npm test` (coverage thresholds from `vitest.config.mts`); `npm run build`; `npm run format:check`; i18n usage audit (ghost and dead keys) |
 
 The same workflow also runs `docker` and `workflow-lint` when their area changed, and `repo-hygiene` on every run (editorconfig, case collisions, documentation bilingual pairs, internal links). See [deployment.md](deployment.md) for the full job table.
