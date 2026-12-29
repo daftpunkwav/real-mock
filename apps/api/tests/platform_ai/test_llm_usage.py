@@ -125,9 +125,27 @@ def test_record_response_anthropic() -> None:
     acc = UsageAccumulator()
     data = {"usage": {"input_tokens": 8, "output_tokens": 3, "cache_read_input_tokens": 2}}
     assert acc.record_response(data, ANTH) is True
-    assert acc.prompt_tokens == 8
+    # Anthropic's input_tokens excludes cached input: the prompt is the sum of
+    # uncached input, cache creation and cache reads.
+    assert acc.prompt_tokens == 10
     assert acc.cached_tokens == 2
     assert acc.billed_responses == 1
+
+
+def test_record_response_anthropic_cache_creation_and_hit_rate() -> None:
+    acc = UsageAccumulator()
+    data = {
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_creation_input_tokens": 300,
+            "cache_read_input_tokens": 600,
+        }
+    }
+    assert acc.record_response(data, ANTH) is True
+    assert acc.prompt_tokens == 1000
+    assert acc.cached_tokens == 600
+    assert acc.cache_hit_rate == 0.6
 
 
 def test_record_response_responses() -> None:
@@ -216,6 +234,19 @@ def test_record_stream_responses_completed() -> None:
     assert acc.record_stream_event(ev, RESP) is True
     assert acc.prompt_tokens == 4
     assert acc.record_stream_event({"type": "other"}, RESP) is False
+
+
+def test_record_stream_responses_incomplete_and_failed_usage() -> None:
+    acc = UsageAccumulator()
+    for event_type in ("response.incomplete", "response.failed"):
+        ev = {
+            "type": event_type,
+            "response": {"usage": {"input_tokens": 4, "output_tokens": 2}},
+        }
+        assert acc.record_stream_event(ev, RESP) is True
+    assert acc.prompt_tokens == 8
+    assert acc.completion_tokens == 4
+    assert acc.billed_responses == 2
 
 
 def test_record_stream_openai_chat_usage() -> None:

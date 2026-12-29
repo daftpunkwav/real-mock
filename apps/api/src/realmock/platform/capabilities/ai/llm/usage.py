@@ -164,7 +164,13 @@ class UsageAccumulator:
                 return True
             return False
         if protocol == LLMProtocol.OPENAI_RESPONSES:
-            if event.get("type") == "response.completed":
+            # The terminal event can carry the final usage in either the
+            # completed, incomplete (output cap) or failed state.
+            if event.get("type") in (
+                "response.completed",
+                "response.incomplete",
+                "response.failed",
+            ):
                 usage = (event.get("response") or {}).get("usage") or {}
                 return self._absorb(usage, protocol)
             return False
@@ -211,9 +217,15 @@ class UsageAccumulator:
         return True
 
     def _absorb_anthropic(self, usage: dict[str, Any], *, count_request: bool) -> bool:
-        prompt = _as_int(usage.get("input_tokens"))
+        # Anthropic reports uncached input separately from cache creation and
+        # cache reads; the total prompt is their sum. Counting only
+        # ``input_tokens`` systematically under-reports the prompt and lets
+        # ``cached / prompt`` exceed 1 once the cache is warm.
+        cache_read = _as_int(usage.get("cache_read_input_tokens"))
+        cache_creation = _as_int(usage.get("cache_creation_input_tokens"))
+        prompt = _as_int(usage.get("input_tokens")) + cache_creation + cache_read
         completion = _as_int(usage.get("output_tokens"))
-        cached = _as_int(usage.get("cache_read_input_tokens"))
+        cached = cache_read
         if not prompt and not completion:
             return False
         self.prompt_tokens += prompt
