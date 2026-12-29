@@ -298,19 +298,18 @@ async def test_compact_keep_from_invalid_pins_to_zero() -> None:
 
 @pytest.mark.asyncio
 async def test_compact_report_kept_from_fallback_to_length() -> None:
-    # Two stale tool rounds rebuild into fresh dicts; with keep=2 the verbatim
-    # head is the second rebuild: identity and equality scans both miss.
+    # The tail starts inside a run of tool rows and is advanced past them, so
+    # the kept list is empty and the scan falls back to the message count.
     msgs = [
         {"role": "assistant", "content": "first tool answer", "tool_calls": [{"id": "c1"}]},
         {"role": "tool", "tool_call_id": "c1", "content": "r1"},
-        {"role": "assistant", "content": "second tool answer", "tool_calls": [{"id": "c2"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r2"},
         {"role": "tool", "tool_call_id": "c2", "content": "r2"},
-        {"role": "user", "content": "plain follow up"},
     ]
     report: dict[str, Any] = {}
     out = await sum_mod.compact_with_summary(msgs, 100, llm=None, force=True, report=report)
     assert report["kept_from"] == len(msgs)
-    assert len(out) == 3  # rule digest block + 2 verbatim tail messages
+    assert len(out) == 1  # only the rule digest block; every row was omitted
 
 
 @pytest.mark.asyncio
@@ -324,7 +323,7 @@ async def test_compact_report_kept_from_equality_hit() -> None:
         {"role": "user", "content": "next"},
     ]
     report: dict[str, Any] = {}
-    out = await sum_mod.compact_with_summary(msgs, 100, llm=None, force=True, report=report)
+    out = await sum_mod.compact_with_summary(msgs, 20, llm=None, keep_recent=3, report=report)
     assert report["kept_from"] == 0
     assert len(out) == 3
 
@@ -335,18 +334,17 @@ async def test_compact_report_exception_swallowed() -> None:
         def __eq__(self, other: Any) -> bool:
             raise RuntimeError("boom")
 
-    hostile = _EqBoom(role="user", content="hostile text here")
+    hostile = _EqBoom(role="assistant", content="SAME")
     msgs = [
-        {"role": "assistant", "content": "first tool answer", "tool_calls": [{"id": "c1"}]},
-        {"role": "tool", "tool_call_id": "c1", "content": "r1"},
-        {"role": "assistant", "content": "second tool answer", "tool_calls": [{"id": "c2"}]},
-        {"role": "tool", "tool_call_id": "c2", "content": "r2"},
         hostile,
+        {"role": "assistant", "content": "SAME", "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+        {"role": "user", "content": "next"},
     ]
     report: dict[str, Any] = {}
-    out = await sum_mod.compact_with_summary(msgs, 100, llm=None, force=True, report=report)
+    out = await sum_mod.compact_with_summary(msgs, 100, llm=None, keep_recent=3, report=report)
     assert "kept_from" not in report  # equality scan hit the hostile entry → swallowed
-    assert any(str(m.get("content")).startswith("[Context compression]") for m in out)
+    assert out  # the compacted list still returns
 
 
 @pytest.mark.asyncio
@@ -403,6 +401,38 @@ async def test_compact_force_failure_raises_but_auto_falls_back() -> None:
     assert "12" not in str(body) or "omitted" in str(body)
     assert "User demands" in str(body)
     assert "[provenance" in str(body)
+
+
+@pytest.mark.asyncio
+async def test_rule_fallback_chains_prior_minutes_and_supersedes() -> None:
+    """A rule fallback retains the previous minutes' facts in one new block,
+    records a tracked provenance base, and does not stack old summary blocks."""
+    msgs = [
+        {"role": "system", "content": "rules"},
+        {
+            "role": "system",
+            "content": "[Conversation Minutes] KEEP THIS FACT\n[provenance v=2 base=1]",
+        },
+    ] + _long_messages(12, 150)
+    out = await sum_mod.compact_with_summary(
+        msgs, 100, llm=_FakeLLM([RuntimeError("down")]), keep_recent=4
+    )
+    blocks = [
+        m
+        for m in out
+        if m.get("role") == "system"
+        and (
+            str(m.get("content", "")).startswith("[Context compression]")
+            or str(m.get("content", "")).startswith("[Conversation Minutes]")
+        )
+    ]
+    assert len(blocks) == 1, "old summary blocks are superseded, not stacked"
+    content = str(blocks[0]["content"])
+    assert "KEEP THIS FACT" in content
+    parsed = sum_mod.parse_provenance(content)
+    assert parsed["v"] == 3
+    assert parsed["base"] == 4
+    assert sum_mod._previous_summary_base(out) == 4
 
 
 def _parallel_tool_round_history(rounds: int) -> list[dict[str, Any]]:

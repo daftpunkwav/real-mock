@@ -35,6 +35,50 @@ def test_estimate_tokens_and_messages() -> None:
     assert estimate_messages_tokens(msgs) > 0
 
 
+def test_estimate_messages_tokens_counts_tool_call_payloads() -> None:
+    """Tool declarations are part of the provider request: their serialized
+    arguments, ids and envelopes must be budgeted, not counted as zero."""
+    from realmock.platform.capabilities.ai.context.estimation import (
+        MESSAGE_OVERHEAD_TOKENS,
+        TOOL_CALL_OVERHEAD_TOKENS,
+    )
+
+    arguments = '{"path": "' + "x" * 400 + '"}'
+    msg = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": arguments},
+            }
+        ],
+    }
+    total = estimate_messages_tokens([msg])
+    assert total >= (
+        MESSAGE_OVERHEAD_TOKENS + TOOL_CALL_OVERHEAD_TOKENS + estimate_tokens(arguments)
+    )
+    # Tool-result rows carry the paired call id as well.
+    tool_row = {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+    assert estimate_messages_tokens([tool_row]) > (MESSAGE_OVERHEAD_TOKENS + estimate_tokens("ok"))
+    # Pre-parsed dict arguments are serialized rather than dropped.
+    dict_args = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"function": {"name": "f", "arguments": {"k": "v" * 80}}}],
+    }
+    assert estimate_messages_tokens([dict_args]) > MESSAGE_OVERHEAD_TOKENS
+    # Reasoning blocks echoed back to the provider count too.
+    thinking = {
+        "role": "assistant",
+        "content": "done",
+        "thinking_blocks": [{"type": "thinking", "thinking": "z" * 200}],
+    }
+    plain = {"role": "assistant", "content": "done"}
+    assert estimate_messages_tokens([thinking]) > estimate_messages_tokens([plain])
+
+
 def test_image_tokens_and_vision_select() -> None:
     assert estimate_image_url_tokens("") == 0
     assert estimate_image_url_tokens("u") == est_mod.MIN_IMAGE_ITEM_TOKENS

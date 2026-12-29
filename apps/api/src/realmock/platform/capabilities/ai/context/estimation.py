@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -27,6 +28,9 @@ LATIN_CHARS_PER_TOKEN = 4.0
 #: Fixed per-message framing cost (role tags, separators), mirroring the
 #: block/role overhead convention of token-meter style estimators.
 MESSAGE_OVERHEAD_TOKENS = 4
+#: Framing cost of one declared tool call (id/type/function envelope) on top
+#: of its serialized id, name and arguments.
+TOOL_CALL_OVERHEAD_TOKENS = 4
 
 _CJK_RE = re.compile(
     r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
@@ -54,6 +58,9 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     """Estimate the total token count of a message list.
 
     Supports multimodal ``content``: when ``content`` is a ``list``, sum its text fragments individually.
+    Assistant tool-call declarations and tool-result ids are part of the
+    provider request too, so their serialized payload is counted; omitting
+    them underestimates tool-heavy histories and lets them overflow the window.
     Adds a small fixed framing cost per message (role tags, separators).
     """
     total = 0
@@ -61,6 +68,17 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
         if not isinstance(m, dict):
             continue
         total += MESSAGE_OVERHEAD_TOKENS
+        for key in ("tool_call_id", "name"):
+            value = m.get(key)
+            if value:
+                total += estimate_tokens(str(value))
+        tool_calls = m.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                total += _estimate_tool_call_tokens(call)
+        thinking_blocks = m.get("thinking_blocks")
+        if thinking_blocks:
+            total += estimate_tokens(_json_text(thinking_blocks))
         content = m.get("content", "")
         if isinstance(content, list):
             for item in content:
@@ -73,6 +91,35 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
             continue
         else:
             total += estimate_tokens(str(content))
+    return total
+
+
+def _json_text(value: Any) -> str:
+    """Compact JSON rendering for payloads the provider receives verbatim."""
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _estimate_tool_call_tokens(call: Any) -> int:
+    """One declared tool call: envelope plus id, function name and arguments."""
+    if not isinstance(call, dict):
+        return TOOL_CALL_OVERHEAD_TOKENS
+    total = TOOL_CALL_OVERHEAD_TOKENS
+    call_id = call.get("id")
+    if call_id:
+        total += estimate_tokens(str(call_id))
+    function = call.get("function")
+    if isinstance(function, dict):
+        name = function.get("name")
+        if name:
+            total += estimate_tokens(str(name))
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            total += estimate_tokens(arguments)
+        elif arguments is not None:
+            total += estimate_tokens(_json_text(arguments))
     return total
 
 
