@@ -28,4 +28,41 @@ def parse_tool_arguments(raw: str | dict[str, Any] | None) -> dict[str, Any]:
         return {}
 
 
-__all__ = ["parse_tool_arguments"]
+def decode_tool_arguments(raw: str | dict[str, Any] | None) -> tuple[dict[str, Any], str | None]:
+    """Decode function-calling arguments and report why a payload is unusable.
+
+    Unlike :func:`parse_tool_arguments`, which silently falls back to ``{}``,
+    this returns an actionable error for a non-empty payload that is not a JSON
+    object. Agent loops surface that error to the model as the tool's
+    observation instead of executing the tool with fabricated empty arguments.
+
+    Returns:
+        ``(arguments, error)``; ``error`` is ``None`` for a valid object (or an
+        absent/blank payload, which legitimately means no arguments).
+    """
+    if raw is None:
+        return {}, None
+    if isinstance(raw, dict):
+        return raw, None
+    if not isinstance(raw, str):
+        return {}, f"arguments must be a JSON object string, got {type(raw).__name__}"
+    if not raw.strip():
+        return {}, None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return (
+            {},
+            f"invalid JSON at character {exc.pos}: {exc.msg}. "
+            "Re-issue the call with a valid JSON object of arguments.",
+        )
+    if not isinstance(data, dict):
+        return (
+            {},
+            f"arguments must be a JSON object, got {type(data).__name__}. "
+            "Re-issue the call with a JSON object of arguments.",
+        )
+    return data, None
+
+
+__all__ = ["decode_tool_arguments", "parse_tool_arguments"]

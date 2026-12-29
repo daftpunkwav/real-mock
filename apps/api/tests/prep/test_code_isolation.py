@@ -37,8 +37,13 @@ def test_process_backend_runs_snippet_with_name_attached() -> None:
     assert result.exit_code == 0
     assert "hi 42" in result.stdout
     assert result.isolation == "process"
-    assert result.notes == ()
-    assert "isolation: process" in format_observation(result)
+    # The process backend cannot enforce OS sandbox controls; it must say so
+    # explicitly instead of presenting itself as a hard sandbox.
+    assert "user_switch=unavailable" in " ".join(result.notes)
+    assert "network=unavailable" in " ".join(result.notes)
+    observation = format_observation(result)
+    assert "isolation: process" in observation
+    assert "user_switch=unavailable" in observation
 
 
 def test_backend_instance_is_used_directly() -> None:

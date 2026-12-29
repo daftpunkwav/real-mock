@@ -285,7 +285,7 @@ async def test_loop_still_converts_unexpected_tool_errors_to_observations() -> N
     result = await run_agent_loop(
         llm,
         [{"role": "user", "content": "hi"}],
-        tools=[{"type": "function", "function": {"name": "flaky"}}],
+        tools=[{"type": "function", "function": {"name": "guarded"}}],
         execute=execute,
         max_rounds=1,
     )

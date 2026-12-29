@@ -1287,3 +1287,215 @@ async def test_agent_loop_environment_hint_carries_model_and_clock() -> None:
     )
     assert "Model in use: unknown." in bare.seen_messages[0][-1]["content"]
     assert not any("Model in use" in str(m.get("content")) for m in result.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_arguments", ["{not-json", '["not", "an", "object"]', "null"])
+async def test_agent_loop_rejects_malformed_tool_arguments(raw_arguments: str) -> None:
+    """A non-object argument payload becomes an explicit observation instead of
+    silently executing the tool with fabricated empty arguments."""
+    llm = _FakeLLM(
+        [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": raw_arguments},
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "done", "tool_calls": None},
+        ]
+    )
+    executed: list[str] = []
+
+    async def execute(name: str, args: dict) -> str:
+        executed.append(name)
+        return "ok"
+
+    result = await run_agent_loop(
+        llm,
+        [{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup"}}],
+        execute=execute,
+        max_rounds=2,
+    )
+    assert executed == []
+    tool_rows = [m for m in result.messages if m.get("role") == "tool"]
+    assert len(tool_rows) == 1
+    assert tool_rows[0]["tool_call_id"] == "c1"
+    assert '"error": "invalid_tool_arguments"' in tool_rows[0]["content"]
+    assert result.final_content == "done"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_rejects_undeclared_tool_without_executing() -> None:
+    """A model or prompt-injected name outside this round's tool declarations
+    must never reach the executor; it lands as an explicit observation."""
+    llm = _FakeLLM(
+        [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "secret_tool", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "done", "tool_calls": None},
+        ]
+    )
+    executed: list[str] = []
+
+    async def execute(name: str, args: dict) -> str:
+        executed.append(name)
+        return "should not run"
+
+    result = await run_agent_loop(
+        llm,
+        [{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup"}}],
+        execute=execute,
+        max_rounds=2,
+    )
+    assert executed == []
+    tool_rows = [m for m in result.messages if m.get("role") == "tool"]
+    assert len(tool_rows) == 1 and tool_rows[0]["tool_call_id"] == "c1"
+    assert '"error": "unknown_tool"' in tool_rows[0]["content"]
+    assert result.final_content == "done"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_does_not_execute_truncated_tool_calls() -> None:
+    """Tool calls emitted when the output cap was hit are never executed;
+    each gets a retryable observation paired with its declaration."""
+    llm = _FakeLLM(
+        [
+            {
+                "role": "assistant",
+                "content": None,
+                "finish_reason": "length",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": '{"q": "x"}'},
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "reissued properly", "tool_calls": None},
+        ]
+    )
+    executed: list[str] = []
+
+    async def execute(name: str, args: dict) -> str:
+        executed.append(name)
+        return "should not run"
+
+    result = await run_agent_loop(
+        llm,
+        [{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup"}}],
+        execute=execute,
+        max_rounds=2,
+    )
+    assert executed == []
+    tool_rows = [m for m in result.messages if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_rows] == ["c1"]
+    assert '"error": "truncated_tool_arguments"' in tool_rows[0]["content"]
+    assert result.final_content == "reissued properly"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_survives_failing_display_callbacks() -> None:
+    """A broken progress callback must not abort the round before every sibling
+    tool result has landed in the working history."""
+    llm = _FakeLLM(
+        [
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning": "plan",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "c2", "function": {"name": "b", "arguments": "{}"}},
+                ],
+            },
+            {"role": "assistant", "content": "final", "tool_calls": None, "reasoning": "wrap up"},
+        ]
+    )
+    executed: list[str] = []
+
+    async def execute(name: str, args: dict) -> str:
+        executed.append(name)
+        return f"{name}-ok"
+
+    def broken_tool(*args: Any) -> None:
+        raise RuntimeError("progress channel down")
+
+    def broken_thinking(text: str) -> None:
+        raise RuntimeError("reasoning channel down")
+
+    result = await run_agent_loop(
+        llm,
+        [{"role": "user", "content": "hi"}],
+        tools=[
+            {"type": "function", "function": {"name": "a"}},
+            {"type": "function", "function": {"name": "b"}},
+        ],
+        execute=execute,
+        max_rounds=3,
+        on_tool=broken_tool,
+        on_thinking=broken_thinking,
+    )
+    assert result.final_content == "final"
+    assert sorted(executed) == ["a", "b"]
+    landed = [m["tool_call_id"] for m in result.messages if m.get("role") == "tool"]
+    assert sorted(landed) == ["c1", "c2"]
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_survives_failing_content_callback() -> None:
+    """A failing speculative content sink cannot drop the streamed final message."""
+    llm = _FakeStreamLLM(
+        rounds=[
+            [
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "function": {"name": "lookup", "arguments": "{}"}}
+                        ],
+                    },
+                }
+            ],
+            [
+                {"type": "text", "text": "Final"},
+                {"type": "message", "message": {"role": "assistant", "content": "Final"}},
+            ],
+        ]
+    )
+
+    async def execute(name: str, args: dict) -> str:
+        return "ok"
+
+    def broken_content(text: str) -> None:
+        raise RuntimeError("token sink down")
+
+    result = await run_agent_loop(
+        llm,
+        [{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "lookup"}}],
+        execute=execute,
+        max_rounds=3,
+        on_content=broken_content,
+    )
+    assert result.final_content == "Final"
