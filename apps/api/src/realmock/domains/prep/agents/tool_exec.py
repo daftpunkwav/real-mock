@@ -68,6 +68,27 @@ _TOOL_CIRCUIT_BREAKER_STREAK = 3
 # legacy SEARCH_UNAVAILABLE marker (older prompts/models key on the marker).
 RETRIEVAL_ERROR_CODE = "retrieval_unavailable"
 _RETRIEVAL_LEGACY_MARKERS = ("SEARCH_UNAVAILABLE", "search temporarily unavailable")
+#: Only retrieval-backed tools can fail with a retrieval-outage observation;
+#: a successful tool that merely quotes the marker in its content must never
+#: be discarded and re-run as a failed search.
+_RETRIEVAL_TOOLS = frozenset({"web_search", "web_fetch"})
+#: Connection/timeout exception names that are safe to retry once.
+_RETRYABLE_ERROR_NAMES = frozenset(
+    {
+        "ConnectError",
+        "ConnectTimeout",
+        "ConnectionError",
+        "ConnectionResetError",
+        "ReadError",
+        "WriteError",
+        "RemoteProtocolError",
+        "SSLError",
+        "TimeoutError",
+        "APIConnectionError",
+        "APITimeoutError",
+        "RateLimitError",
+    }
+)
 
 ToolRunner = Callable[[str, dict[str, Any], Session], Awaitable[tuple[str, list[SearchHit]]]]
 ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[str]]
@@ -82,6 +103,36 @@ def _resolve_timeout(name: str, args: dict[str, Any]) -> float:
     if spec is not None:
         return float(spec.timeout_seconds)
     return float(_CONTROL_TOOL_TIMEOUTS.get(name, _TOOL_TIMEOUT_SEC))
+
+
+def _is_retryable_exception(exc: Exception) -> bool:
+    """Whether an exception is a transient condition worth one more attempt.
+
+    Deterministic failures (bad arguments, unknown tool, 4xx validation,
+    permission errors) are terminal: retrying them only doubles latency and
+    can repeat side effects. Connection failures, provider backpressure and
+    explicit timeouts remain retryable.
+    """
+    if type(exc).__name__ in _RETRYABLE_ERROR_NAMES:
+        return True
+    text = str(exc).lower()
+    if any(
+        marker in text
+        for marker in (
+            "rate limit",
+            "temporarily unavailable",
+            "timed out",
+            "timeout",
+            " 408",
+            " 429",
+            " 500",
+            " 502",
+            " 503",
+            " 504",
+        )
+    ):
+        return True
+    return isinstance(exc, TimeoutError)
 
 
 def build_execute_callback(
@@ -155,13 +206,30 @@ def build_execute_callback(
             ensure_ascii=False,
         )
 
-    def _is_retrieval_failure(obs: str) -> bool:
+    def _is_retrieval_failure(tool: str, obs: str) -> bool:
         """Detect retrieval failures via the structured code or legacy markers.
 
         The structured ``retrieval_unavailable`` code is authoritative; legacy
-        substring markers stay for observations produced before the code existed.
+        markers stay for observations produced before the code existed. Only
+        web retrieval tools qualify, and a legacy marker must be the leading
+        line (the shape the search backend emits) so successful content that
+        quotes the phrase is never mistaken for an outage.
         """
-        return RETRIEVAL_ERROR_CODE in obs or any(m in obs for m in _RETRIEVAL_LEGACY_MARKERS)
+        if tool not in _RETRIEVAL_TOOLS:
+            return False
+        text = str(obs or "").lstrip()
+        if text.startswith(_RETRIEVAL_LEGACY_MARKERS):
+            return True
+        if RETRIEVAL_ERROR_CODE in text[:200]:
+            return True
+        if text.startswith("{"):
+            try:
+                payload = json.loads(text.split("\n", 1)[0])
+            except (json.JSONDecodeError, TypeError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("error") == RETRIEVAL_ERROR_CODE:
+                return True
+        return False
 
     def _dialog_already_shown() -> bool:
         return isinstance(asked_user, dict) and bool(asked_user.get("on"))
@@ -220,7 +288,7 @@ def build_execute_callback(
                     run_named_tool(name, args, db),
                     timeout=timeout,
                 )
-                if obs is not None and not _is_retrieval_failure(obs):
+                if obs is not None and not _is_retrieval_failure(name, obs):
                     failure = None
                     break
                 # Retrieval outage: retryable — the tool ran but its source failed.
@@ -248,6 +316,8 @@ def build_execute_callback(
                 safe_detail = redact_secrets_in_text(str(exc))[:400]
                 logger.warning("Tool failed %s: %s", name, safe_detail, exc_info=True)
                 failure = ("tool_failed", safe_detail)
+                if not _is_retryable_exception(exc):
+                    attempts_left = 0
             if attempts_left > 0:
                 # Transient failures get a short pause, then one more shot;
                 # only the final outcome tallies the circuit breaker.

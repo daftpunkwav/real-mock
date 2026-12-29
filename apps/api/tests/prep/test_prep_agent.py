@@ -144,7 +144,8 @@ async def test_run_named_tool_search_invalid_json_select(monkeypatch) -> None:
     )
     assert text == "not-json{{{"
     assert hits == []
-    assert agent._turn_state.expanded is True
+    # Unparseable payload loads nothing, so it must not consume the one load.
+    assert agent._turn_state.expanded is False
 
 
 @pytest.mark.asyncio

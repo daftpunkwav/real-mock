@@ -553,6 +553,15 @@ async def run_chat(
             _abandon_resumed_turn(agent, agent.messages)
             persist_failed_turn(agent, db)
         raise
+    except (asyncio.CancelledError, GeneratorExit):
+        # Cancellation is a BaseException, so it bypasses the Exception branch
+        # above. The question was already appended to the live history in
+        # ``_prepare_turn``; persist it (and roll a consumed dialog pointer
+        # back) so a refresh never loses the user's input.
+        if not committed:
+            _abandon_resumed_turn(agent, agent.messages)
+            persist_failed_turn(agent, db)
+        raise
 
 
 async def _stream_waiting_line(agent: "PrepAgent") -> AsyncIterator[str | dict[str, Any]]:
@@ -688,30 +697,45 @@ async def run_chat_stream(
             compact_options=compact_options,
             memory_index_limit=memory_index_limit,
         )
+    except (asyncio.CancelledError, GeneratorExit):
+        # Prepare mutates the live history (appends the user row, may consume
+        # a pending dialog). A disconnect inside this window must still keep
+        # the question and restore the resume snapshot instead of dropping
+        # both on refresh.
+        _abandon_resumed_turn(agent, agent.messages)
+        persist_failed_turn(agent, db)
+        raise
     except Exception:
         # Prepare-window failure after the user message was appended: persist
         # the question so it survives a refresh, then surface the error.
         persist_failed_turn(agent, db)
         raise
 
-    start_event = compaction_event(
-        pre_build,
-        working,
-        build_report,
-        context_window=agent.context_window,
-        threshold=(
-            compact_threshold
-            if isinstance(compact_threshold, (int, float)) and 0 < compact_threshold < 1
-            else DEFAULT_AUTO_COMPACT_THRESHOLD
-        ),
-    )
-    if start_event is not None:
-        yield start_event
-    yield {
-        "type": "status",
-        "text": _THINKING_STATUS.get(ui_locale or "", _THINKING_STATUS_DEFAULT),
-    }
-    await asyncio.sleep(0)
+    try:
+        start_event = compaction_event(
+            pre_build,
+            working,
+            build_report,
+            context_window=agent.context_window,
+            threshold=(
+                compact_threshold
+                if isinstance(compact_threshold, (int, float)) and 0 < compact_threshold < 1
+                else DEFAULT_AUTO_COMPACT_THRESHOLD
+            ),
+        )
+        if start_event is not None:
+            yield start_event
+        yield {
+            "type": "status",
+            "text": _THINKING_STATUS.get(ui_locale or "", _THINKING_STATUS_DEFAULT),
+        }
+        await asyncio.sleep(0)
+    except (asyncio.CancelledError, GeneratorExit):
+        # The first yields sit before the main stream try/finally. A stop
+        # button here must still persist the question that prepare appended.
+        _abandon_resumed_turn(agent, agent.messages)
+        persist_failed_turn(agent, db)
+        raise
 
     # Bounded queue: backpressure when the SSE consumer lags instead of
     # unbounded memory growth on slow connections.
@@ -925,6 +949,12 @@ async def run_chat_stream(
                 # persist the consumed pointer: roll back to the pause
                 # snapshot so the answer can still resume on retry.
                 _abandon_resumed_turn(agent, context)
+            # Plain cancellation (no dialog) can land while a parallel tool
+            # round is in flight: the assistant declaration exists but its
+            # sibling results never arrived. Complete those open calls with
+            # explicit interrupted observations before persisting so the
+            # stored history is always provider-valid.
+            complete_interrupted_tool_calls(context)
             persist_cancel(
                 agent,
                 context,
@@ -963,10 +993,28 @@ async def run_chat_stream(
             thinking=thinking or "".join(streamed_thinking),
         ):
             # The turn died before finalize (LLM quota/auth errors,
-            # closing-stream failures): persist the just-typed question so it
-            # survives a refresh, then let the route render the error event.
+            # closing-stream failures). If some reply text had already reached
+            # the user, keep it as a stopped turn instead of discarding it on
+            # refresh; otherwise persist the just-typed question.
             _abandon_resumed_turn(agent, agent.messages)
-            persist_failed_turn(agent, db)
+            partial = sanitize_final_reply(final)[0].strip() if final else ""
+            if partial:
+                context = working if loop_done else (loop_working.get("working") or working)
+                persist_cancel(
+                    agent,
+                    context,
+                    partial,
+                    content_state,
+                    db,
+                    tool_steps=tool_steps or streamed_steps,
+                    search_groups=search_groups,
+                    thinking=thinking or "".join(streamed_thinking),
+                    compact_threshold=compact_threshold,
+                    compact_options=compact_options,
+                    turn_id=turn_id,
+                )
+            else:
+                persist_failed_turn(agent, db)
         raise
 
 
