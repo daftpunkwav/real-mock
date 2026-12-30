@@ -18,10 +18,10 @@ Run from `apps/api` unless noted:
 
 | Gate | Command | Note |
 |---|---|---|
-| Lint | `python -m ruff check apps/api` | from repo root; the `dev` extra pins `ruff==0.17.4` |
-| Types | `python -m mypy src` | the `dev` extra pins `mypy==2.4.1`; blocking, must stay at 0 errors |
+| Lint | `python -m ruff check apps/api` | from repo root; the `dev` extra pins `ruff==0.17.8` |
+| Types | `python -m mypy src` | the `dev` extra pins `mypy==2.5.0`; blocking, must stay at 0 errors |
 | Tests | `python -m pytest` | Coverage gate >=90% over the whole `realmock` package (`--cov=realmock` in CI) |
-| Deps audit | `pip-audit --ignore-vuln PYSEC-2026-311 --ignore-vuln PYSEC-2026-3813 --ignore-vuln PYSEC-2026-3814 --ignore-vuln PYSEC-2026-3815` | chromadb 1.5.9 known issues with no upstream fix; declared in `pyproject.toml` |
+| Deps audit | `pip-audit --ignore-vuln PYSEC-2026-311 --ignore-vuln PYSEC-2026-3813 --ignore-vuln PYSEC-2026-3814 --ignore-vuln PYSEC-2026-3815 --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406` | chromadb 1.5.9 and its transitive orjson 3.13.0 have known issues with no upstream fix; declared in `pyproject.toml` |
 | Deps policy | `python scripts/ci/check_python_deps_policy.py` | from repo root; banned packages in `scripts/ci/dependency-policy.json` (scans the installed env, transitive included) |
 | Deps lock | `python scripts/ci/check_python_lock_sync.py` | from repo root; the CI lock `apps/api/requirements-ci.lock` must match `pyproject.toml` |
 
