@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from realmock.platform.capabilities.ai.llm.tool_args import parse_tool_arguments
+from realmock.platform.capabilities.ai.llm.tool_args import (
+    decode_tool_arguments,
+    parse_tool_arguments,
+)
 from realmock.platform.core.agent_error_log import error_scope, log_agent_error
 from realmock.platform.core.errors import ApiBusinessError
 from realmock.platform.core.security import redact_secrets_in_text
@@ -93,6 +97,26 @@ def build_environment_hint(llm: Any) -> dict[str, str]:
             f"{now:%Y-%m-%d} ({now:%A}) {now:%H:%M}, timezone {tz_name}."
         ),
     }
+
+
+def declared_tool_names(tools: list[dict[str, Any]] | None) -> frozenset[str]:
+    """Names the model is allowed to call this round.
+
+    Only tools present in the request's ``tools`` array are executable: a
+    provider or prompt injection cannot turn an undeclared name into a real
+    capability. Accepts both the OpenAI wrapper shape and a bare function
+    schema so tests and alternate callers stay supported.
+    """
+    names: set[str] = set()
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function")
+        spec = function if isinstance(function, dict) else tool
+        name = spec.get("name")
+        if name:
+            names.add(str(name))
+    return frozenset(names)
 
 
 # One-shot continuation instruction when a final answer was cut by the model's
@@ -190,12 +214,20 @@ async def _notify_tool(
     result: str,
     tc_id: str,
 ) -> None:
-    """Fire the tool-step display callback; awaits awaitable returns."""
+    """Fire the tool-step display callback; awaits awaitable returns.
+
+    Display callbacks are observers: their failure is logged and never allowed
+    to abort the round mid-landing (which would leave the remaining parallel
+    results unpaired in the working history).
+    """
     if on_tool is None:
         return
-    maybe = on_tool(name, args, result, tc_id)
-    if maybe is not None and inspect.isawaitable(maybe):
-        await maybe
+    try:
+        maybe = on_tool(name, args, result, tc_id)
+        if maybe is not None and inspect.isawaitable(maybe):
+            await maybe
+    except Exception:
+        logger.warning("Agent tool-step callback failed tool=%s", name, exc_info=True)
 
 
 async def run_agent_loop(
@@ -373,9 +405,12 @@ async def run_agent_loop(
             thinking_emitted = True
             round_thinking.append(text)
             if on_thinking is not None:
-                maybe = on_thinking(display)
-                if maybe is not None and inspect.isawaitable(maybe):
-                    await maybe
+                try:
+                    maybe = on_thinking(display)
+                    if maybe is not None and inspect.isawaitable(maybe):
+                        await maybe
+                except Exception:
+                    logger.warning("Agent thinking callback failed", exc_info=True)
 
         # Tool-free final round: without a tools parameter the model can only
         # answer with text, so the cap produces a real answer instead of
@@ -451,14 +486,14 @@ async def run_agent_loop(
             thinking_parts.append("".join(round_thinking))
 
         tool_calls = msg.get("tool_calls") or []
+        finish_reason = str(msg.get("finish_reason") or "")
+        truncated_output = finish_reason in ("length", "max_tokens") or finish_reason.startswith(
+            "incomplete"
+        )
         if not tool_calls:
             content = msg.get("content")
             text = str(content or "").strip()
-            finish_reason = str(msg.get("finish_reason") or "")
-            truncated = finish_reason in ("length", "max_tokens") or finish_reason.startswith(
-                "incomplete"
-            )
-            if truncated and text and not continuation_used and round_i < max_rounds - 1:
+            if truncated_output and text and not continuation_used and round_i < max_rounds - 1:
                 # The answer hit the model's output cap mid-stream: keep the
                 # partial answer in history and resume seamlessly next round
                 # instead of shipping a silently amputated reply.
@@ -505,7 +540,7 @@ async def run_agent_loop(
                 continue
             if content:
                 final_text = continuation_prefix + str(content)
-                if truncated:
+                if truncated_output:
                     # Continuation already spent: mark honestly instead of
                     # shipping a second silent amputation.
                     final_text += _TRUNCATION_MARKER
@@ -535,11 +570,70 @@ async def run_agent_loop(
             assistant_turn["thinking_blocks"] = thinking_blocks
         working.append(assistant_turn)
 
+        allowed_names = declared_tool_names(round_tools)
+
+        if truncated_output:
+            # Tool arguments emitted under an output-token cap may be cut
+            # mid-JSON. Never execute a partial call: annotate each request and
+            # let the model re-issue it compactly on the next round.
+            tool_used = True
+            for position, tc in enumerate(tool_calls):
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                tc_id = str(tc.get("id") or f"call_{round_i}_{name}_{position}")
+                observation = json.dumps(
+                    {
+                        "error": "truncated_tool_arguments",
+                        "tool": name,
+                        "message": (
+                            "The model hit its output token limit while emitting this "
+                            "tool call, so its arguments may be incomplete and the call "
+                            "was not executed. Re-issue this call with valid arguments."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+                _land_tool_result(working, tc, observation, "ok", tc_id)
+                await _notify_tool(on_tool, name, {}, observation, tc_id)
+            continue
+
         async def _run_one(tc: dict[str, Any]) -> tuple[str, str]:
             """Run one call; returns ``(result, status)`` with status ``ok``/``halt``/``pause``."""
             fn = tc.get("function") or {}
             name = str(fn.get("name") or "")
-            args = parse_tool_arguments(fn.get("arguments"))
+            if name not in allowed_names:
+                logger.info("Agent rejected undeclared tool call tool=%s", name)
+                return (
+                    json.dumps(
+                        {
+                            "error": "unknown_tool",
+                            "name": name,
+                            "message": (
+                                "This tool is not declared for this round. Call only "
+                                "the tools supplied in the request."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "ok",
+                )
+            raw_arguments = fn.get("arguments")
+            args, argument_error = decode_tool_arguments(raw_arguments)
+            if argument_error is not None:
+                logger.info(
+                    "Agent tool call has invalid arguments tool=%s: %s", name, argument_error
+                )
+                return (
+                    json.dumps(
+                        {
+                            "error": "invalid_tool_arguments",
+                            "tool": name,
+                            "message": argument_error,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "ok",
+                )
             try:
                 result = await execute(name, args)
                 if compact_observation is not None:

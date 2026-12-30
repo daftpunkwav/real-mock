@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from realmock.platform.config import get_settings
-from realmock.platform.core.security import UnsafeURLError, is_safe_http_url
+from realmock.platform.core.security import UnsafeURLError, is_safe_http_url, redact_secrets_in_text
 
 from .base import _is_local_allowed, _require_https
 from .openai_transport import embed_texts
@@ -34,9 +34,10 @@ async def test_connection(client: "LLMClient") -> tuple[bool, str]:
         )
         return True, reply[:100]
     except httpx.HTTPStatusError as e:
-        return False, f"HTTP {e.response.status_code}: {e.response.text[:200]}"
+        body = redact_secrets_in_text(str(e.response.text or ""))[:200]
+        return False, f"HTTP {e.response.status_code}: {body}"
     except Exception as e:
-        return False, str(e)
+        return False, redact_secrets_in_text(str(e))[:400]
 
 
 async def embed(

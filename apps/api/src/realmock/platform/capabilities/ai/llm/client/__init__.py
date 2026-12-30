@@ -12,7 +12,7 @@ helpers.
 """
 
 from .llm_client import LLMClient
-from .tool_args import parse_tool_arguments
+from .tool_args import decode_tool_arguments, parse_tool_arguments
 from .unified_client import UnifiedLLMClient
 
-__all__ = ["LLMClient", "UnifiedLLMClient", "parse_tool_arguments"]
+__all__ = ["LLMClient", "UnifiedLLMClient", "decode_tool_arguments", "parse_tool_arguments"]

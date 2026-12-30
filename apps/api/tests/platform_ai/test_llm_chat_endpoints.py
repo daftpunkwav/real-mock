@@ -138,6 +138,23 @@ async def test_test_connection_generic_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_test_connection_redacts_key_in_upstream_error() -> None:
+    """A provider error body echoing the credential must not reach the UI verbatim."""
+    client = _client()
+    http = AsyncMock()
+    err_resp = MagicMock()
+    err_resp.status_code = 401
+    err_resp.text = "invalid key sk-abcdef1234567890abcdef12"
+    exc = httpx.HTTPStatusError("401", request=MagicMock(), response=err_resp)
+    http.post = AsyncMock(side_effect=exc)
+    with patch.object(ce_mod, "make_pinned_async_client", return_value=_pinned(http)):
+        ok, text = await ce_mod.test_connection(client)
+    assert ok is False
+    assert "HTTP 401" in text
+    assert "sk-abcdef1234567890abcdef12" not in text
+
+
+@pytest.mark.asyncio
 async def test_chat_message_with_reasoning() -> None:
     client = _client()
     http = AsyncMock()

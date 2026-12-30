@@ -81,6 +81,19 @@ async def test_llm_ext_test_connection_generic_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_llm_ext_test_connection_redacts_key_in_error_text() -> None:
+    from realmock.platform.capabilities.ai.llm.client import llm_client_ext as mod
+
+    class _C:
+        async def chat(self, messages, temperature=0):
+            raise RuntimeError("upstream rejected sk-abcdef1234567890abcdef12")
+
+    ok, msg = await mod.test_connection(_C())  # type: ignore[arg-type]
+    assert ok is False
+    assert "sk-abcdef1234567890abcdef12" not in msg
+
+
+@pytest.mark.asyncio
 async def test_llm_ext_embed_unsafe_base_raises(monkeypatch) -> None:
     from realmock.platform.capabilities.ai.llm.client import llm_client_ext as mod
     from realmock.platform.core.security import UnsafeURLError

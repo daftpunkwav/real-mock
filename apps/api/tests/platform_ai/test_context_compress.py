@@ -917,6 +917,14 @@ async def test_compact_force_llm_failure_raises_instead_of_truncating() -> None:
 
 
 @pytest.mark.asyncio
+async def test_compact_force_empty_summary_raises_instead_of_truncating() -> None:
+    """An empty completion is a failure: manual /compact must not rule-truncate."""
+    llm = _SummarizerLLM(reply="   ")
+    with pytest.raises(RuntimeError):
+        await compact_with_summary(_small_history(), 100000, llm=llm, keep_recent=2, force=True)
+
+
+@pytest.mark.asyncio
 async def test_compact_custom_threshold_gates_llm_summary() -> None:
     """The settings threshold (50–90%) decides when auto-compaction summarizes."""
     big = "contentcontentcontentcontentcontentcontentcontentcontent" * 5
@@ -978,3 +986,82 @@ def test_compress_messages_never_severs_tool_pairs() -> None:
             open_ids = {str(tc.get("id")) for tc in m.get("tool_calls") or []}
         elif m.get("role") == "tool":
             assert m.get("tool_call_id") in open_ids
+
+
+@pytest.mark.asyncio
+async def test_compact_summarizes_old_tool_evidence_before_pruning() -> None:
+    """Tool evidence from earlier turns must reach the LLM minutes and the
+    deterministic ledger instead of being pruned before the summary sees it."""
+    llm = _SummarizerLLM(reply="Session goal: keep the evidence")
+    msgs = (
+        [{"role": "system", "content": "Rules"}]
+        + _turn_with_tools(
+            "old question",
+            "TOOL-EVIDENCE body at https://example.com/found",
+            "old answer",
+        )
+        + [{"role": "user", "content": "latest question"}]
+    )
+    out = await compact_with_summary(msgs, 100000, llm=llm, keep_recent=2, force=True)
+    prompt = llm.chat_calls[0][0]["content"]
+    assert "TOOL-EVIDENCE" in prompt
+    assert "https://example.com/found" in prompt
+    summary = next(
+        m
+        for m in out
+        if m["role"] == "system" and str(m.get("content", "")).startswith("[Conversation Minutes]")
+    )
+    assert "https://example.com/found" in summary["content"]
+    assert "Tool call ledger" in summary["content"]
+
+
+def test_compress_rule_fallback_keeps_tool_ledger_evidence() -> None:
+    """The rule-based path keeps folded tool results in its summary block."""
+    msgs = (
+        [{"role": "system", "content": "Rules"}]
+        + _turn_with_tools(
+            "old question",
+            "EVIDENCE body at https://example.com/rule-fallback",
+            "Previous answer" + "Supplement" * 1000,
+        )
+        + [{"role": "user", "content": "latest question"}]
+    )
+    out = compress_messages(msgs, max_tokens=5000, keep_recent=1)
+    summary = next(
+        m for m in out if m["role"] == "system" and "Context compression" in str(m.get("content"))
+    )
+    assert "https://example.com/rule-fallback" in summary["content"]
+    assert "Tool call ledger" in summary["content"]
+
+
+@pytest.mark.asyncio
+async def test_compact_keep_from_inside_tool_run_pulls_back_to_declaration() -> None:
+    """A keep_from pin inside a tool-result run keeps the owning declaration
+    and the result together instead of opening the tail with an orphan tool row."""
+    llm = _SummarizerLLM(reply="Notes")
+    msgs: list[dict] = [
+        {"role": "system", "content": "Rules"},
+        {"role": "user", "content": "q1"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "evidence"},
+        {"role": "assistant", "content": "answer1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "answer2"},
+    ]
+    out = await compact_with_summary(msgs, 100000, llm=llm, force=True, keep_from=2)
+    tail = [m for m in out if m.get("role") != "system"]
+    assert tail[0]["role"] != "tool"
+    declaration = next(m for m in tail if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert any(tc.get("id") == "c1" for tc in declaration["tool_calls"])
+    result = next(m for m in tail if m.get("role") == "tool")
+    assert result["tool_call_id"] == "c1"

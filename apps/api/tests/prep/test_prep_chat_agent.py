@@ -526,6 +526,126 @@ async def test_run_chat_stream_cancel_persists(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_chat_stream_partial_closing_failure_persists_stopped(monkeypatch) -> None:
+    """If the closing stream dies after emitting text, the visible partial
+    reply is persisted as a stopped turn instead of being dropped on refresh."""
+    import realmock.domains.prep.agents.chat as chat_mod
+
+    async def _prep(agent, user_text, db, **kwargs):
+        return CompactionOptions(), "tc", [{"role": "user", "content": "hi"}], [], {}
+
+    monkeypatch.setattr(chat_mod, "_prepare_turn", _prep)
+    monkeypatch.setattr(chat_mod, "compaction_event", lambda *a, **k: None)
+
+    async def _ok_rounds(
+        runner, outcome, events, working, db, asked_user=None, content_state=None, **kwargs
+    ):
+        outcome["value"] = ([{"role": "user", "content": "hi"}], None, [], [], "")
+        if False:
+            yield "x"
+
+    monkeypatch.setattr(chat_mod, "stream_background_events", _ok_rounds)
+
+    async def _partial_closing(messages, temperature=0.7):
+        yield "half "
+        raise RuntimeError("closing stream broke")
+
+    agent = _make_agent()
+    agent.llm = SimpleNamespace(chat_stream=_partial_closing, context_window=8000)
+    captured: dict[str, object] = {}
+    failed: list[bool] = []
+    monkeypatch.setattr(
+        chat_mod,
+        "persist_cancel",
+        lambda agent_, context, final, content_state, db, **kw: captured.update(
+            {"final": final, "tool_steps": kw.get("tool_steps")}
+        ),
+    )
+    monkeypatch.setattr(chat_mod, "persist_failed_turn", lambda agent_, db: failed.append(True))
+    with pytest.raises(RuntimeError, match="closing stream broke"):
+        async for _ in chat_mod.run_chat_stream(agent, "hi", _FakeDB()):  # type: ignore[arg-type]
+            pass
+    assert captured["final"] == "half"
+    assert failed == []
+
+
+@pytest.mark.asyncio
+async def test_run_chat_stream_cancel_completes_dangling_tool_calls(monkeypatch) -> None:
+    """Cancelling a parallel tool round persists paired history: every declared
+    call gets an explicit interrupted observation before the save."""
+    import asyncio
+
+    import realmock.domains.prep.agents.chat as chat_mod
+
+    async def _prep(agent, user_text, db, **kwargs):
+        return CompactionOptions(), "tc", [{"role": "user", "content": "hi"}], [], {}
+
+    monkeypatch.setattr(chat_mod, "_prepare_turn", _prep)
+    monkeypatch.setattr(chat_mod, "compaction_event", lambda *a, **k: None)
+
+    async def _cancel_rounds(
+        runner, outcome, events, working, db, asked_user=None, content_state=None, **kwargs
+    ):
+        kwargs["working_out"]["working"] = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "web_search", "arguments": "{}"}},
+                    {"id": "c2", "function": {"name": "code_exec", "arguments": "{}"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "finished"},
+        ]
+        raise asyncio.CancelledError()
+        if False:
+            yield "x"
+
+    monkeypatch.setattr(chat_mod, "stream_background_events", _cancel_rounds)
+    captured = {}
+
+    def _fake_persist(agent, context, final, content_state, db, **kwargs):
+        captured["context"] = [dict(m) for m in context]
+
+    monkeypatch.setattr(chat_mod, "persist_cancel", _fake_persist)
+    agent = _make_agent()
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in chat_mod.run_chat_stream(agent, "hi", _FakeDB()):  # type: ignore[arg-type]
+            pass
+    rows = captured["context"]
+    by_id = {m.get("tool_call_id"): m for m in rows if m.get("role") == "tool"}
+    assert by_id["c1"]["content"] == "finished"
+    assert "Interrupted before its result was recorded" in by_id["c2"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_run_chat_stream_prepare_cancel_persists_question(monkeypatch) -> None:
+    """A disconnect inside the prepare window still stores the typed question."""
+    import asyncio
+
+    import realmock.domains.prep.agents.chat as chat_mod
+
+    async def _prep(agent, user_text, db, **kwargs):
+        agent.messages.append({"role": "user", "content": user_text})
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(chat_mod, "_prepare_turn", _prep)
+    saved: list[dict] = []
+
+    def _fake_persist_failed_turn(agent, db):
+        saved.append({"messages": [dict(m) for m in agent.messages]})
+
+    monkeypatch.setattr(chat_mod, "persist_failed_turn", _fake_persist_failed_turn)
+    agent = _make_agent()
+    agent.messages = []
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in chat_mod.run_chat_stream(agent, "keep me", _FakeDB()):  # type: ignore[arg-type]
+            pass
+    assert saved and saved[0]["messages"][-1] == {"role": "user", "content": "keep me"}
+
+
+@pytest.mark.asyncio
 async def test_run_chat_stream_cancel_persists_streamed_trace(monkeypatch) -> None:
     """A stop mid-loop persists the thinking/tool steps already streamed.
 

@@ -9,11 +9,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from realmock.platform.capabilities.ai.agent.working_memory import WorkingMemory
 from realmock.platform.capabilities.ai.context.estimation import (
     _omitted_digest,
+    _plain_text,
     estimate_messages_tokens,
     estimate_tokens,
 )
@@ -223,6 +225,63 @@ def _align_split_start(rest: list[dict[str, Any]], start: int) -> int:
     return start
 
 
+# URL extractor for the deterministic tool ledger (citations survive folding).
+_URL_RE = re.compile(r"https?://[^\s)\"'>\]]+")
+
+
+def format_tool_ledger(
+    omitted: list[dict[str, Any]],
+    *,
+    max_entries: int = 30,
+    result_chars: int = 220,
+    args_chars: int = 120,
+    max_urls: int = 20,
+) -> str:
+    """Deterministic register of folded tool calls (names, args, result heads, URLs).
+
+    LLM minutes compress; facts paraphrase away. The ledger keeps one line per
+    folded tool observation verbatim-abridged plus every referenced URL, so a
+    later turn can still see what was executed and where it came from without
+    recovering the full history.
+    """
+    calls: dict[str, tuple[str, str]] = {}
+    for m in omitted:
+        for tc in m.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            if isinstance(fn, dict):
+                calls[str(tc.get("id") or "")] = (
+                    str(fn.get("name") or "tool"),
+                    str(fn.get("arguments") or ""),
+                )
+    lines: list[str] = []
+    urls: list[str] = []
+    seen_urls: set[str] = set()
+    for m in omitted:
+        if m.get("role") != "tool":
+            continue
+        name, raw_args = calls.get(str(m.get("tool_call_id") or ""), ("tool", ""))
+        result = _plain_text(m.get("content")).replace("\n", " ").strip()
+        if not result:
+            continue
+        for url in _URL_RE.findall(result):
+            if url not in seen_urls:
+                seen_urls.add(url)
+                urls.append(url)
+        args_head = raw_args.replace("\n", " ").strip()[:args_chars]
+        result_head = result[:result_chars] + ("…" if len(result) > result_chars else "")
+        lines.append(f"- {name}({args_head}) -> {result_head}")
+    if not lines and not urls:
+        return ""
+    if len(lines) > max_entries:
+        lines = ["- …(older entries omitted)…", *lines[-max_entries:]]
+    section = "Tool call ledger (folded turns; results abridged):\n" + "\n".join(lines)
+    if urls:
+        section += "\nReferenced URLs:\n" + "\n".join(urls[:max_urls])
+    return section
+
+
 def compress_messages(
     messages: list[dict[str, Any]],
     max_tokens: int,
@@ -241,27 +300,31 @@ def compress_messages(
     - Write omitted user/assistant messages into a summary line; when ``memory`` is supplied, absorb them into working memory as well.
     """
     system = [m for m in messages if m.get("role") == "system"]
-    rest = _prune_stale_tool_pairs(
-        [m for m in messages if m.get("role") != "system"],
-        protected_token_budget=protected_run_budget(max_tokens),
-    )
+    raw_rest = [m for m in messages if m.get("role") != "system"]
+    protected_budget = protected_run_budget(max_tokens)
+    rest = _prune_stale_tool_pairs(raw_rest, protected_token_budget=protected_budget)
     # The old tool took unconditional effect on folding (micro-compression); further compression was only performed when a threshold was exceeded
     if max_tokens > 0 and estimate_messages_tokens(system + rest) <= max_tokens * threshold:
         return system + rest
 
-    start = _align_split_start(rest, max(0, len(rest) - keep_recent))
-    start = _snap_start_to_protected_pair(rest, start)
-    trimmed = rest[start:]
-    omitted = rest[:start]
+    # Choose the fold boundary on the untouched history so old tool evidence
+    # reaches the summary/digest; prune only the tail that is actually replayed.
+    start = _align_split_start(raw_rest, max(0, len(raw_rest) - keep_recent))
+    start = _snap_start_to_protected_pair(raw_rest, start)
+    omitted = raw_rest[:start]
+    trimmed = _prune_stale_tool_pairs(raw_rest[start:], protected_token_budget=protected_budget)
     if memory is not None and omitted:
         memory.absorb_omitted(omitted)
 
     digest = _omitted_digest(omitted)
+    ledger = format_tool_ledger(omitted)
     summary_body = (
         f"[Context compression] The earliest {len(omitted)} messages are omitted; "
         f"the latest {len(trimmed)} are kept verbatim."
     )
     if digest:
         summary_body += "\nSummary:\n" + digest
+    if ledger:
+        summary_body += "\n\n" + ledger
     summary = {"role": "system", "content": summary_body}
     return system + [summary] + trimmed

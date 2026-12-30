@@ -18,7 +18,7 @@ from realmock.platform.capabilities.ai.llm.defaults import (
     LLM_TEST_CONNECTION_TIMEOUT_SECONDS,
 )
 from realmock.platform.core.prompts import strip_emojis
-from realmock.platform.core.security import make_pinned_async_client
+from realmock.platform.core.security import make_pinned_async_client, redact_secrets_in_text
 
 from .base import LLMUpstreamError, _is_local_allowed, _require_https, _retry_request
 from .protocol_utils import _headers
@@ -138,9 +138,10 @@ async def test_connection(client: "UnifiedLLMClient") -> tuple[bool, str]:
             text = extract_text(data, client.protocol)
             return True, text[:100]
         except httpx.HTTPStatusError as e:
-            return False, f"HTTP {e.response.status_code}: {e.response.text[:200]}"
+            body = redact_secrets_in_text(str(e.response.text or ""))[:200]
+            return False, f"HTTP {e.response.status_code}: {body}"
         except Exception as e:
-            return False, str(e)
+            return False, redact_secrets_in_text(str(e))[:400]
 
 
 async def chat_message(

@@ -388,7 +388,6 @@ class PrepAgent:
                     text + "\nToolset already expanded this turn; no further schemas loaded.",
                     hits,
                 )
-            self._turn_state.expanded = True
             selected: list[str] = []
             try:
                 payload = json.loads(text) if isinstance(text, str) else {}
@@ -396,13 +395,19 @@ class PrepAgent:
                 selected = [str(n) for n in raw if isinstance(n, str)]
             except Exception:
                 selected = []
+            if not selected:
+                # Discovery-only call: the model is still choosing which
+                # candidates to load, so the once-per-turn load budget stays
+                # available for a follow-up call that names them.
+                return text, hits
             added = self._expand_turn_tools(selected)
-            if added:
-                return (
-                    text + f"\nLoaded into this turn: {', '.join(added)} — callable next round.",
-                    hits,
-                )
-            return text, hits
+            if not added:
+                return text, hits
+            self._turn_state.expanded = True
+            return (
+                text + f"\nLoaded into this turn: {', '.join(added)} — callable next round.",
+                hits,
+            )
         return await execute_prep_tool(name, args, self.memory, resume_id=self.session.resume_id)
 
     def _build_execute(

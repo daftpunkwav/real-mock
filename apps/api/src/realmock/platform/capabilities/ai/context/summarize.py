@@ -16,7 +16,6 @@ trailing last; volatile content never enters the prefix.
 from __future__ import annotations
 
 import logging
-import re
 import time
 from typing import Any
 
@@ -27,6 +26,7 @@ from realmock.platform.capabilities.ai.context.compress import (
     _align_split_start,
     _prune_stale_tool_pairs,
     _snap_start_to_protected_pair,
+    format_tool_ledger,
     protected_run_budget,
 )
 from realmock.platform.capabilities.ai.context.estimation import (
@@ -178,7 +178,7 @@ def _previous_summary_base(system: list[dict[str, Any]]) -> int | None:
     """Non-system count retained by the previous summary (None when no record)."""
     for m in reversed(system):
         content = m.get("content")
-        if isinstance(content, str) and content.startswith(COMPACTION_SUMMARY_MARKER):
+        if isinstance(content, str) and content.startswith(_PREVIOUS_SUMMARY_MARKERS):
             base = parse_provenance(content).get("base")
             return int(base) if isinstance(base, int) else None
     return None
@@ -188,7 +188,7 @@ def _previous_summary_version(system: list[dict[str, Any]]) -> int:
     """Provenance version of the previous summary (0 when none)."""
     for m in reversed(system):
         content = m.get("content")
-        if isinstance(content, str) and content.startswith(COMPACTION_SUMMARY_MARKER):
+        if isinstance(content, str) and content.startswith(_PREVIOUS_SUMMARY_MARKERS):
             version = parse_provenance(content).get("v", 0)
             return int(version) if isinstance(version, int) else 0
     return 0
@@ -228,63 +228,6 @@ def _transcript_lines(omitted: list[dict[str, Any]]) -> list[str]:
             snippet = snippet[: clip - 1] + "…"
         lines.append(f"{m.get('role')}: {snippet}")
     return lines
-
-
-# URL extractor for the deterministic tool ledger (citations survive folding).
-_URL_RE = re.compile(r"https?://[^\s)\"'>\]]+")
-
-
-def format_tool_ledger(
-    omitted: list[dict[str, Any]],
-    *,
-    max_entries: int = 30,
-    result_chars: int = 220,
-    args_chars: int = 120,
-    max_urls: int = 20,
-) -> str:
-    """Deterministic register of folded tool calls (names, args, result heads, URLs).
-
-    LLM minutes compress; facts paraphrase away. The ledger keeps one line per
-    folded tool observation verbatim-abridged plus every referenced URL, so a
-    later turn can still see what was executed and where it came from without
-    recovering the full history.
-    """
-    calls: dict[str, tuple[str, str]] = {}
-    for m in omitted:
-        for tc in m.get("tool_calls") or []:
-            if not isinstance(tc, dict):
-                continue
-            fn = tc.get("function") or {}
-            if isinstance(fn, dict):
-                calls[str(tc.get("id") or "")] = (
-                    str(fn.get("name") or "tool"),
-                    str(fn.get("arguments") or ""),
-                )
-    lines: list[str] = []
-    urls: list[str] = []
-    seen_urls: set[str] = set()
-    for m in omitted:
-        if m.get("role") != "tool":
-            continue
-        name, raw_args = calls.get(str(m.get("tool_call_id") or ""), ("tool", ""))
-        result = _plain_text(m.get("content")).replace("\n", " ").strip()
-        if not result:
-            continue
-        for url in _URL_RE.findall(result):
-            if url not in seen_urls:
-                seen_urls.add(url)
-                urls.append(url)
-        args_head = raw_args.replace("\n", " ").strip()[:args_chars]
-        result_head = result[:result_chars] + ("…" if len(result) > result_chars else "")
-        lines.append(f"- {name}({args_head}) -> {result_head}")
-    if not lines and not urls:
-        return ""
-    if len(lines) > max_entries:
-        lines = ["- …(older entries omitted)…", *lines[-max_entries:]]
-    section = "Tool call ledger (folded turns; results abridged):\n" + "\n".join(lines)
-    if urls:
-        section += "\nReferenced URLs:\n" + "\n".join(urls[:max_urls])
-    return section
 
 
 async def _summarize_transcript(
@@ -426,10 +369,9 @@ async def compact_with_summary(
     """
     opts = options or CompactionOptions()
     system = [m for m in messages if m.get("role") == "system"]
-    rest = _prune_stale_tool_pairs(
-        [m for m in messages if m.get("role") != "system"],
-        protected_token_budget=protected_run_budget(max_tokens),
-    )
+    raw_rest = [m for m in messages if m.get("role") != "system"]
+    protected_budget = protected_run_budget(max_tokens)
+    rest = _prune_stale_tool_pairs(raw_rest, protected_token_budget=protected_budget)
     if not isinstance(threshold, (int, float)) or not 0 < threshold < 1:
         threshold = 0.3
     # The old tool takes effect unconditionally on folding (micro-compression); LLM records are only generated when the threshold is exceeded
@@ -460,7 +402,9 @@ async def compact_with_summary(
         keep = 2
         if 0 < len(rest) <= 2:
             keep = 0
-    start = max(0, len(rest) - keep)
+    # Boundaries are chosen on the untouched history so omitted tool evidence
+    # is summarized instead of disappearing before the summarizer sees it.
+    start = max(0, len(raw_rest) - keep)
     # Protocol safety: the verbatim tail must not open with an orphan tool
     # result whose assistant(tool_calls) partner was folded into the summary —
     # providers reject that shape with a hard 400 the loop cannot recover from.
@@ -469,8 +413,8 @@ async def compact_with_summary(
     # the next answer would start a new turn instead of resuming.
     # An explicit keep_from pin keeps priority (min below), so pinned callers
     # stay responsible for their own index as documented.
-    start = _align_split_start(rest, start)
-    start = _snap_start_to_protected_pair(rest, start)
+    start = _align_split_start(raw_rest, start)
+    start = _snap_start_to_protected_pair(raw_rest, start)
     if keep_from is not None:
         # Pin semantics: everything from keep_from on stays verbatim, while
         # the retain window still holds — hence the minimum of both cutoffs.
@@ -478,9 +422,40 @@ async def compact_with_summary(
             pinned = max(0, int(keep_from))
         except (TypeError, ValueError):
             pinned = 0
+        if (
+            0 <= pinned < len(raw_rest)
+            and isinstance(raw_rest[pinned], dict)
+            and raw_rest[pinned].get("role") == "tool"
+        ):
+            # A pin landing inside a tool-result run must pull back to the
+            # owning declaration; starting the tail on a bare tool row would
+            # orphan it from its assistant tool_calls. Pulling back keeps the
+            # whole pair verbatim and never drops the declaration.
+            declaration = pinned
+            while (
+                declaration > 0
+                and isinstance(raw_rest[declaration - 1], dict)
+                and raw_rest[declaration - 1].get("role") == "tool"
+            ):
+                declaration -= 1
+            if (
+                declaration > 0
+                and isinstance(raw_rest[declaration - 1], dict)
+                and raw_rest[declaration - 1].get("role") == "assistant"
+            ):
+                pinned = declaration - 1
         start = min(pinned, start)
-    trimmed = rest[start:]
-    omitted = rest[:start]
+        start = _align_split_start(raw_rest, start)
+        start = _snap_start_to_protected_pair(raw_rest, start)
+    # The pin contract keeps everything from ``keep_from`` on verbatim, so a
+    # pinned tail must not have its tool pairs collapsed by the stale-pair
+    # pruning pass. Unpinned tails keep the usual pruning.
+    trimmed = (
+        raw_rest[start:]
+        if keep_from is not None
+        else _prune_stale_tool_pairs(raw_rest[start:], protected_token_budget=protected_budget)
+    )
+    omitted = raw_rest[:start]
     if report is not None:
         # Exact fold cutoff as a backend message index (clients archive
         # everything older for display). Equality scan with a safe fallback:
@@ -534,6 +509,10 @@ async def compact_with_summary(
                 raise
             logger.warning("LLM session record failed, rollback rule summary: %s", e)
             summary_text = ""
+        if force and not summary_text:
+            # An empty completion is a summarizer failure too; manual /compact
+            # must not silently fall through to a rule-based truncation.
+            raise RuntimeError("the summarizer returned an empty summary")
 
     ledger = format_tool_ledger(omitted)
 
@@ -586,14 +565,22 @@ async def compact_with_summary(
         body += "\nSummary:\n" + digest
     if ledger:
         body += "\n\n" + ledger
-    # Rule fallback does not chain prior records into the new note, so older
-    # summary-like blocks stay (unlike the LLM path above, which supersedes
-    # after folding the previous record in). The trailer still records the
-    # measured delta for the card.
-    after_est = estimate_messages_tokens(system + trimmed) + estimate_messages_tokens(
+    # Preserve the previous record's facts while superseding its block: keeping
+    # both old and new summaries would duplicate context and lose the chain on
+    # the next successful LLM compaction.
+    prior = _previous_summary_text(system)
+    kept_system = _without_prior_summaries(system) if prior else system
+    if prior:
+        body += "\nEarlier minutes (retained):\n" + prior
+    after_est = estimate_messages_tokens(kept_system + trimmed) + estimate_messages_tokens(
         [{"role": "system", "content": body}]
     )
-    body += "\n" + format_provenance(before=before_est, after=after_est, base=len(trimmed))
+    body += "\n" + format_provenance(
+        version=_previous_summary_version(system) + 1,
+        before=before_est,
+        after=after_est,
+        base=len(trimmed),
+    )
     if memory is not None:
         memory.absorb_omitted(omitted)
-    return system + [{"role": "system", "content": body}] + trimmed
+    return kept_system + [{"role": "system", "content": body}] + trimmed

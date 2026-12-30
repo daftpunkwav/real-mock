@@ -190,6 +190,28 @@ def test_search_expansion_guard_allows_single_load() -> None:
     assert "github_get_repo" not in llm.tools_seen[2]
 
 
+def test_search_query_only_does_not_consume_load_budget() -> None:
+    """A discovery-only call (no select) must leave the one load available for
+    the follow-up call that names the candidate."""
+    discovery = _tool_call("search_tools", {"query": "repo files"})
+    load = _tool_call("search_tools", {"query": "repo files", "select": ["github_get_file"]})
+    done_round = {"role": "assistant", "content": "done", "tool_calls": None}
+    llm = _FakeLLM([discovery, load, done_round])
+    agent = PrepAgent(_FakeSession(), llm)  # type: ignore[arg-type]
+
+    async def run():
+        return await agent._run_tool_rounds(
+            [{"role": "user", "content": "I need the project file list"}],
+            _FakeDB(),
+            asked_user={"on": False},  # type: ignore[arg-type]
+        )
+
+    asyncio.run(run())
+    assert "github_get_file" not in llm.tools_seen[0]
+    assert "github_get_file" in llm.tools_seen[2], "round 3 must see the loaded schema"
+    assert agent._turn_state.expanded is True
+
+
 def test_search_unknown_select_reports_catalog() -> None:
     agent = PrepAgent(_FakeSession(), _FakeLLM([]))  # type: ignore[arg-type]
 

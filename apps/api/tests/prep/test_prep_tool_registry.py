@@ -342,6 +342,53 @@ async def test_execute_unexpected_exception_returns_json_and_logs(
     assert records[0]["kind"] == "tool_failed"
 
 
+async def test_execute_does_not_retry_deterministic_error() -> None:
+    """A deterministic failure (bad input) is terminal: one call, no retries."""
+    calls = 0
+
+    async def invalid(name, args, db):
+        nonlocal calls
+        calls += 1
+        raise ValueError("bad argument for request")
+
+    execute = _callback(invalid)
+    out = await execute("web_search", {"query": "q"})
+    assert calls == 1
+    assert "tool_failed" in out
+
+
+async def test_execute_marker_inside_successful_content_is_not_an_outage() -> None:
+    """A successful result that merely quotes a retrieval marker is kept."""
+    calls = 0
+
+    async def ok(name, args, db):
+        nonlocal calls
+        calls += 1
+        return "Article: search temporarily unavailable is discussed here.", []
+
+    execute = _callback(ok)
+    out = await execute("web_search", {"query": "q"})
+    assert calls == 1
+    assert "retrieval_failed" not in out
+    assert "Article:" in out
+
+
+async def test_execute_non_retrieval_tool_never_classified_as_retrieval_failure() -> None:
+    """A write tool's summary quoting the marker must not be discarded."""
+    calls = 0
+
+    async def ok(name, args, db):
+        nonlocal calls
+        calls += 1
+        return "SEARCH_UNAVAILABLE mentioned in summary", []
+
+    execute = _callback(ok)
+    out = await execute("memory_write", {"summary": "Keyed fact"})
+    assert calls == 1
+    assert "retrieval_failed" not in out
+    assert "SEARCH_UNAVAILABLE mentioned" in out
+
+
 async def test_execute_timeout_is_logged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

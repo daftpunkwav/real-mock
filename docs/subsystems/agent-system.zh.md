@@ -6,7 +6,7 @@
 
 | 模块 | 用途 |
 | --- | --- |
-| `loop.py` | `run_agent_loop()` 驱动工具轮次,直到模型不再请求工具或达到 `max_rounds`;结果为 `LoopResult`(`messages`、`final_content`、`tool_used`、`halted`、`thinking`)。不带 `tool_calls` 的正文即最终答案并结束循环。同一轮的多个工具调用并行执行(`asyncio.gather`);超出 `max_tools_per_round`(默认 8)的调用仍保留在 assistant 消息中声明,并收到明确的"未执行"观察。最后一轮注入收尾提示;循环因 `AgentHalt` 而终止;`ApiBusinessError` 向调用方传播。 |
+| `loop.py` | `run_agent_loop()` 驱动工具轮次,直到模型不再请求工具或达到 `max_rounds`;结果为 `LoopResult`(`messages`、`final_content`、`tool_used`、`halted`、`thinking`)。不带 `tool_calls` 的正文即最终答案并结束循环。同一轮的多个工具调用并行执行(`asyncio.gather`);超出 `max_tools_per_round`(默认 8)的调用仍保留在 assistant 消息中声明,并收到明确的"未执行"观察。仅本轮已声明的工具可执行:未声明名称、非法 JSON 参数以及被输出上限截断的调用都会返回明确的错误观察,不会调用工具。展示回调(thinking/content/tool)相互隔离,回调失败不会中断本轮或破坏工具配对。最后一轮注入收尾提示;循环因 `AgentHalt` 而终止;`ApiBusinessError` 向调用方传播。 |
 | `llm_round.py` | `_call_llm_round()` — 每轮一次模型调用,优先流式 `chat_message_stream`(推理增量实时可见),客户端缺少流式或协议不支持时回退非流式 `chat_message`。另含 `_truncate_tool_result`,上限为 `TOOL_OBSERVATION_SOFT_CHARS`(12,000)。 |
 | `events.py` | 进度事件契约:`AgentEvent`(dict)、`OnAgentEvent` 接受同步或异步回调,`emit_agent_event()` 统一发射并 await 回调;回调失败仅记日志,绝不抛出。 |
 | `halt.py` | `AgentHalt` — 工具请求立即结束循环的信号(其 message 作为工具观察写回)。 |
@@ -32,7 +32,7 @@
 
 | 后端 | 强制控制 |
 | --- | --- |
-| `process.py`(`ProcessIsolation`) | 墙钟超时、私有临时工作目录、净化环境。不切换用户、不阻断网络、无 cgroup 限额。Windows、开发机与非 root 进程下的默认后端。 |
+| `process.py`(`ProcessIsolation`) | 墙钟超时、私有临时工作目录、净化环境。不切换用户、不阻断网络、无 cgroup 限额。Windows、开发机与非 root 进程下的默认后端。无法强制的控制以 `user_switch=unavailable`、`network=unavailable`、`cgroup=unavailable`、`bind_ro=unavailable` 写入 `CompletedSnippet.notes`,降级可见。 |
 | `linux_job.py`(`LinuxJobIsolation`) | 仅限 Linux。切换到非特权账户(默认 `nobody`,经 `setpriv` / `runuser`),全新网络命名空间(`unshare -n`,loopback 亦关闭),`/sys/fs/cgroup/realmock-codeexec` 下的 cgroup v2 `memory.max`(默认 256 MiB)与 `cpu.max`(默认 `50000 100000` — 半个 CPU),并在私有挂载命名空间内尽力将 `/` 重挂载为只读。通过探测 OS 助手选择启动策略,优先级:`contained` > `userns-mapped` > `netonly` > `userns-netonly` > `plain`。无法强制执行的控制一律以 `<control>=unavailable` 显式记入 `notes` — 绝不静默降级。可用 `CODEEXEC_*` 环境变量调节。 |
 
 ## `context/` — 上下文窗口管理
@@ -40,9 +40,9 @@
 | 模块 | 用途 |
 | --- | --- |
 | `assembly.py` | 入口;`prepare_llm_context` 编排(压缩 + 以独立 system 分区注入工作记忆)。 |
-| `estimation.py` | 面向预算检查的按文字系统粗估 token(中文 ≈ 1.5 字符/token,拉丁文 ≈ 4);图片 data URL 按 32 字符/token 计,并预留窗口的 `VISION_CONTEXT_IMAGE_RATIO`(0.35)。 |
-| `compress.py` | 规则式 `compress_messages`(保留 system 消息 + 最近尾部 + 摘要行)与折叠陈旧工具调用对;产物标记 `[Conversation Minutes]` / `[Context compression]`。 |
-| `summarize.py` | `compact_with_summary` — 超阈值时由 LLM 生成分段纪要,增量替换被省略的对话;LLM 失败回退规则式摘要(记日志、可见),`force=True` 时不回退。 |
+| `estimation.py` | 面向预算检查的按文字系统粗估 token(中文 ≈ 1.5 字符/token,拉丁文 ≈ 4);图片 data URL 按 32 字符/token 计,并预留窗口的 `VISION_CONTEXT_IMAGE_RATIO`(0.35)。assistant 的工具调用声明(id、名称、序列化参数)与工具结果 id 也计入估算;漏算会低估工具密集型历史。 |
+| `compress.py` | 规则式 `compress_messages`(保留 system 消息 + 最近尾部 + 摘要行)与折叠陈旧工具调用对;产物标记 `[Conversation Minutes]` / `[Context compression]`。折叠边界在未剪枝的原始历史上选择,使旧工具证据先进入摘要、工具账本与工作记忆,再对回放尾部做陈旧工具对剪枝。 |
+| `summarize.py` | `compact_with_summary` — 超阈值时由 LLM 生成分段纪要,增量替换被省略的对话;LLM 失败回退规则式摘要(记日志、可见),`force=True` 时不回退。两条路径都先摘要再剪枝旧工具对;规则回退把既有纪要事实保留在单个替代块中,`force=True` 下空响应也视为失败。 |
 | `blob_compression.py` | 超长文本 blob 的 LLM 压缩;失败时返回显式标记的首尾摘录。 |
 | `options.py` | `CompactionOptions` 值对象;强度档位 `light` / `balanced` / `aggressive`,逐字保底尾窗分别为 10 / 4 / 0 条消息。 |
 

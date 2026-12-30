@@ -63,9 +63,12 @@ async def _call_llm_round(
                 if maybe_think is not None and inspect.isawaitable(maybe_think):
                     await maybe_think
             elif etype == "text" and emit_content is not None:
-                maybe = emit_content(str(event.get("text") or ""))
-                if maybe is not None and inspect.isawaitable(maybe):
-                    await maybe
+                try:
+                    maybe = emit_content(str(event.get("text") or ""))
+                    if maybe is not None and inspect.isawaitable(maybe):
+                        await maybe
+                except Exception:
+                    logger.warning("Agent content callback failed", exc_info=True)
             elif etype == "message":
                 candidate = event.get("message")
                 if isinstance(candidate, dict):
