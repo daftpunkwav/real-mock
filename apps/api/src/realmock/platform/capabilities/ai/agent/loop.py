@@ -230,6 +230,121 @@ async def _notify_tool(
         logger.warning("Agent tool-step callback failed tool=%s", name, exc_info=True)
 
 
+def _make_thinking_emitter(
+    round_thinking: list[str],
+    thinking_state: dict[str, bool],
+    on_thinking: OnThinkFn | None,
+) -> Callable[[str], Awaitable[None]]:
+    """Build one round's reasoning-delta emitter.
+
+    Defined outside the loop so the closure captures only this round's
+    arguments: the first segment after a previous round carries the display
+    separator, while ``round_thinking`` keeps the original persisted segments.
+    """
+
+    async def emit_thinking(text: str) -> None:
+        if not text:
+            return
+        display = ("\n\n" + text) if (thinking_state["emitted"] and not round_thinking) else text
+        thinking_state["emitted"] = True
+        round_thinking.append(text)
+        if on_thinking is not None:
+            try:
+                maybe = on_thinking(display)
+                if maybe is not None and inspect.isawaitable(maybe):
+                    await maybe
+            except Exception:
+                logger.warning("Agent thinking callback failed", exc_info=True)
+
+    return emit_thinking
+
+
+async def _run_tool_call(
+    tc: dict[str, Any],
+    *,
+    execute: ExecuteFn,
+    allowed_names: frozenset[str],
+    compact_observation: Callable[[str], Awaitable[str]] | None,
+    allow_pause: bool,
+    error_context: dict[str, Any] | None,
+) -> tuple[str, str]:
+    """Run one declared call; returns ``(result, status)`` with status ``ok``/``halt``/``pause``."""
+    fn = tc.get("function") or {}
+    name = str(fn.get("name") or "")
+    if name not in allowed_names:
+        logger.info("Agent rejected undeclared tool call tool=%s", name)
+        return (
+            json.dumps(
+                {
+                    "error": "unknown_tool",
+                    "name": name,
+                    "message": (
+                        "This tool is not declared for this round. Call only "
+                        "the tools supplied in the request."
+                    ),
+                },
+                ensure_ascii=False,
+            ),
+            "ok",
+        )
+    raw_arguments = fn.get("arguments")
+    args, argument_error = decode_tool_arguments(raw_arguments)
+    if argument_error is not None:
+        logger.info("Agent tool call has invalid arguments tool=%s: %s", name, argument_error)
+        return (
+            json.dumps(
+                {
+                    "error": "invalid_tool_arguments",
+                    "tool": name,
+                    "message": argument_error,
+                },
+                ensure_ascii=False,
+            ),
+            "ok",
+        )
+    try:
+        result = await execute(name, args)
+        if compact_observation is not None:
+            result = await compact_observation(str(result or ""))
+        else:
+            result = _truncate_tool_result(str(result or ""))
+        return result, "ok"
+    except AgentPause as pause:
+        if not allow_pause:
+            # The caller cannot resume an open call: land the pause text as a
+            # plain observation so the history stays protocol-complete.
+            return pause.observation, "ok"
+        # Display-only card text; the model-facing result arrives out-of-band
+        # when the caller resumes the open call.
+        return pause.observation, "pause"
+    except AgentHalt as halt:
+        observation = halt.observation
+        if compact_observation is not None:
+            observation = await compact_observation(observation)
+        else:
+            observation = _truncate_tool_result(observation)
+        return observation, "halt"
+    except Exception as tool_exc:
+        if isinstance(tool_exc, ApiBusinessError):
+            raise
+        logger.warning("Tool execution failed tool=%s: %s", name, tool_exc)
+        # Domain guards that persist their own failure record mark the
+        # exception with ``already_logged`` and classify it via ``error_kind``
+        # (see ToolGuardError in the interview domain). The attributes are a
+        # duck-typed contract: absent ones fall back to a plain tool failure,
+        # exactly one record per failure.
+        if not getattr(tool_exc, "already_logged", False):
+            domain, session = error_scope(error_context)
+            log_agent_error(
+                domain=domain,
+                session=session,
+                tool=name,
+                kind=getattr(tool_exc, "error_kind", "tool_failed"),
+                message=str(tool_exc),
+            )
+        return f"Tool execution failed: {redact_secrets_in_text(str(tool_exc))}", "ok"
+
+
 async def run_agent_loop(
     llm: Any,
     messages: list[dict[str, Any]],
@@ -331,7 +446,7 @@ async def run_agent_loop(
     halted = False
     paused = False
     thinking_parts: list[str] = []
-    thinking_emitted = False
+    thinking_state = {"emitted": False}
     drift_corrected = False
     # Provider-reported usage of the LAST completed round (snapshot diff of the
     # client accumulator). Each round's prompt includes the full history, so the
@@ -393,45 +508,12 @@ async def run_agent_loop(
                 call_messages.append(countdown_hint(remaining_rounds, urgent=urgent))
 
         round_thinking: list[str] = []
-
-        async def emit_thinking(text: str) -> None:
-            nonlocal thinking_emitted
-            if not text:
-                return
-            # Display channel: the inter-round separator is prepended only at
-            # the first segment of a new round; round_thinking keeps the
-            # original segments.
-            display = ("\n\n" + text) if (thinking_emitted and not round_thinking) else text
-            thinking_emitted = True
-            round_thinking.append(text)
-            if on_thinking is not None:
-                try:
-                    maybe = on_thinking(display)
-                    if maybe is not None and inspect.isawaitable(maybe):
-                        await maybe
-                except Exception:
-                    logger.warning("Agent thinking callback failed", exc_info=True)
+        emit_thinking = _make_thinking_emitter(round_thinking, thinking_state, on_thinking)
 
         # Tool-free final round: without a tools parameter the model can only
         # answer with text, so the cap produces a real answer instead of
         # another round of tool calls that ignores the advisory hint.
         round_tools = None if (final_round_tool_free and is_last_round) else tools
-
-        async def call_round_llm() -> dict[str, Any]:
-            # Speculative content streaming only after the first tool round: a
-            # pre-tool content round may still be drift-retried (its text would
-            # then be generated twice), so pre-tool text stays buffered and
-            # reaches the display through the caller's replay path. After tools
-            # have run, a content-only round is always the final answer.
-            emit_content = on_content if (on_content is not None and tool_used) else None
-            return await _call_llm_round(
-                llm,
-                call_messages,
-                temperature=temperature,
-                tools=round_tools,
-                emit_thinking=emit_thinking,
-                emit_content=emit_content,
-            )
 
         msg: dict[str, Any] | None = None
         attempts_left = 1 + max(0, round_retries)
@@ -440,7 +522,20 @@ async def run_agent_loop(
             attempts_left -= 1
             try:
                 before = _usage_totals(llm)
-                msg = await call_round_llm()
+                # Speculative content streaming only after the first tool round:
+                # a pre-tool content round may still be drift-retried, so its
+                # text stays buffered and reaches display through the caller's
+                # replay path. After tools have run, a content-only round is
+                # always the final answer.
+                emit_content = on_content if (on_content is not None and tool_used) else None
+                msg = await _call_llm_round(
+                    llm,
+                    call_messages,
+                    temperature=temperature,
+                    tools=round_tools,
+                    emit_thinking=emit_thinking,
+                    emit_content=emit_content,
+                )
                 last_round_usage = _round_usage_delta(llm, before)
                 break
             except Exception as e:
@@ -597,87 +692,18 @@ async def run_agent_loop(
                 await _notify_tool(on_tool, name, {}, observation, tc_id)
             continue
 
-        async def _run_one(tc: dict[str, Any]) -> tuple[str, str]:
-            """Run one call; returns ``(result, status)`` with status ``ok``/``halt``/``pause``."""
-            fn = tc.get("function") or {}
-            name = str(fn.get("name") or "")
-            if name not in allowed_names:
-                logger.info("Agent rejected undeclared tool call tool=%s", name)
-                return (
-                    json.dumps(
-                        {
-                            "error": "unknown_tool",
-                            "name": name,
-                            "message": (
-                                "This tool is not declared for this round. Call only "
-                                "the tools supplied in the request."
-                            ),
-                        },
-                        ensure_ascii=False,
-                    ),
-                    "ok",
-                )
-            raw_arguments = fn.get("arguments")
-            args, argument_error = decode_tool_arguments(raw_arguments)
-            if argument_error is not None:
-                logger.info(
-                    "Agent tool call has invalid arguments tool=%s: %s", name, argument_error
-                )
-                return (
-                    json.dumps(
-                        {
-                            "error": "invalid_tool_arguments",
-                            "tool": name,
-                            "message": argument_error,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    "ok",
-                )
-            try:
-                result = await execute(name, args)
-                if compact_observation is not None:
-                    result = await compact_observation(str(result or ""))
-                else:
-                    result = _truncate_tool_result(str(result or ""))
-                return result, "ok"
-            except AgentPause as pause:
-                if not allow_pause:
-                    # The caller cannot resume an open call: land the pause
-                    # text as a plain observation so the history stays
-                    # protocol-complete for providers.
-                    return pause.observation, "ok"
-                # Display-only card text; the model-facing result arrives
-                # out-of-band when the caller resumes the open call.
-                return pause.observation, "pause"
-            except AgentHalt as halt:
-                observation = halt.observation
-                if compact_observation is not None:
-                    observation = await compact_observation(observation)
-                else:
-                    observation = _truncate_tool_result(observation)
-                return observation, "halt"
-            except ApiBusinessError:
-                raise
-            except Exception as tool_exc:
-                logger.warning("Tool execution failed tool=%s: %s", name, tool_exc)
-                # Domain guards that persist their own failure record mark the
-                # exception with ``already_logged`` and classify it via
-                # ``error_kind`` (see ToolGuardError in the interview domain).
-                # The attributes are a duck-typed contract: absent ones fall
-                # back to a plain tool failure, exactly one record per failure.
-                if not getattr(tool_exc, "already_logged", False):
-                    domain, session = error_scope(error_context)
-                    log_agent_error(
-                        domain=domain,
-                        session=session,
-                        tool=name,
-                        kind=getattr(tool_exc, "error_kind", "tool_failed"),
-                        message=str(tool_exc),
-                    )
-                return f"Tool execution failed: {redact_secrets_in_text(str(tool_exc))}", "ok"
-
-        outcomes = await asyncio.gather(*(_run_one(tc) for tc in limited), return_exceptions=True)
+        coroutines = [
+            _run_tool_call(
+                tc,
+                execute=execute,
+                allowed_names=allowed_names,
+                compact_observation=compact_observation,
+                allow_pause=allow_pause,
+                error_context=error_context,
+            )
+            for tc in limited
+        ]
+        outcomes = await asyncio.gather(*coroutines, return_exceptions=True)
         tool_calls_so_far += len(limited)
         halted = False
         paused = False

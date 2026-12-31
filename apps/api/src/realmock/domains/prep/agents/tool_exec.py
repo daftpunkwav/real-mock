@@ -297,19 +297,20 @@ def build_execute_callback(
                 # observation and the persisted error record.
                 failure = ("retrieval_failed", redact_secrets_in_text(str(obs or ""))[:400])
                 obs = None
-            except ApiBusinessError:
-                # Business failures (auth/quota/validation) must surface as HTTP
-                # errors via the route layer, never as model observations.
-                # ApiBusinessError subclasses HTTPException, so the FastAPI
-                # envelope handler renders the catalog copy and status code.
-                raise
             except asyncio.TimeoutError:
                 logger.warning("Tool timeout %s (%.0fs)", name, timeout)
                 failure = ("tool_timeout", f"{name} exceeded its {timeout:.0f}s timeout")
             except Exception as exc:
+                if isinstance(exc, ApiBusinessError):
+                    # Business failures (auth/quota/validation) must surface as
+                    # HTTP errors via the route layer, never as model
+                    # observations. ApiBusinessError subclasses HTTPException,
+                    # so the FastAPI envelope handler renders the catalog copy
+                    # and status code.
+                    raise
                 # Convert to a JSON observation (resume-executor contract) so the model
                 # always sees the failure and the streak counts it; never propagate
-                # (ApiBusinessError above is the only exception that propagates).
+                # (ApiBusinessError is the only exception that propagates).
                 # Redact before exposing to the model: tracebacks may carry keys/paths.
                 # The traceback stays attached: the log pipeline (SafeFormatter)
                 # redacts the rendered exception text.
