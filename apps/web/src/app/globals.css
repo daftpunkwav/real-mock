@@ -545,6 +545,16 @@ button:active:not(:disabled),
   height: auto;
   display: block;
   margin-inline: auto;
+  font-family:
+    var(--font-dm-sans),
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei",
+    "Noto Sans SC",
+    sans-serif;
 }
 
 .anim-fade-in {

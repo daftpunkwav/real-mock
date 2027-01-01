@@ -106,6 +106,10 @@ async function renderPass({ chart, id, dark }: RenderDiagramOptions): Promise<st
       "maxEdges",
       "htmlLabels",
     ],
+    // Keep the rendered SVG self-contained: mermaid 13 otherwise emits
+    // CSS custom-property references (var(--_...)) that depend on a host
+    // stylesheet this app does not ship, leaving node fills unresolved.
+    output: { cssVariables: false },
     ...buildDiagramTheme(dark),
   });
   // Models sometimes pack the flowchart direction and the first node onto one
