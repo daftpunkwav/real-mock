@@ -55,7 +55,8 @@ describe("renderDiagramSvg", () => {
     expect(svg).toContain("请求进入");
     // mermaid 13 wraps long CJK labels across <tspan> rows; the text content
     // must still be complete even though the source markup is no longer one run.
-    expect(svg.replace(/<[^>]*>/g, "")).toContain("限流：单实例/租户配额");
+    const parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
+    expect(parsed.documentElement.textContent).toContain("限流：单实例/租户配额");
     expect(svg).toContain("OPEN");
   }, 30_000);
 
