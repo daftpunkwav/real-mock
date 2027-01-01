@@ -11,12 +11,13 @@
  */
 
 /**
- * The interface font stack, mirrored from tailwind.config.js. mermaid writes
- * this into the diagram's own stylesheet, so CJK node labels render in the app
- * face instead of the theme's Latin-only fallback.
+ * Fallback font stack passed to mermaid's theme configuration. mermaid 13
+ * validates family lists and rejects CSS `var()` references, so the app face
+ * (`--font-dm-sans`) is applied to rendered diagrams by the `.mermaid-block svg`
+ * rule in globals.css; this plain stack keeps the SVG readable without it.
  */
 export const DIAGRAM_FONT_FAMILY =
-  'var(--font-dm-sans), system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif';
 
 /** Light palette, from the :root tokens in globals.css. */
 const LIGHT_THEME_VARIABLES = {

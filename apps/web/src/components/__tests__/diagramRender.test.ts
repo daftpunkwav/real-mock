@@ -53,7 +53,9 @@ describe("renderDiagramSvg", () => {
     expect(svg).not.toContain("<foreignObject");
     expect(svg).toContain("<text");
     expect(svg).toContain("请求进入");
-    expect(svg).toContain("限流：单实例/租户配额");
+    // mermaid 13 wraps long CJK labels across <tspan> rows; the text content
+    // must still be complete even though the source markup is no longer one run.
+    expect(svg.replace(/<[^>]*>/g, "")).toContain("限流：单实例/租户配额");
     expect(svg).toContain("OPEN");
   }, 30_000);
 
@@ -78,9 +80,12 @@ describe("renderDiagramSvg", () => {
     expect(light).toContain("请求进入");
     expect(dark).toContain("请求进入");
     // Node fill: the light token #e8f0fe against the dark one #1c2b3a.
-    expect(light).toContain("fill:#e8f0fe");
-    expect(dark).toContain("fill:#1c2b3a");
-    expect(dark).not.toContain("fill:#e8f0fe");
+    // mermaid 13 writes paint as SVG attributes; CSS variables must stay off
+    // so the sanitized SVG remains self-contained after injection.
+    expect(light).toContain('fill="#e8f0fe"');
+    expect(dark).toContain('fill="#1c2b3a"');
+    expect(dark).not.toContain('fill="#e8f0fe"');
+    expect(light).not.toContain("var(--_");
   }, 30_000);
 
   it("serializes overlapping renders so a theme switch cannot repaint a chart", async () => {
@@ -91,8 +96,8 @@ describe("renderDiagramSvg", () => {
       renderDiagramSvg({ chart: CHART, id: "parallel-light", dark: false }),
       renderDiagramSvg({ chart: CHART, id: "parallel-dark", dark: true }),
     ]);
-    expect(light).toContain("fill:#e8f0fe");
-    expect(dark).toContain("fill:#1c2b3a");
+    expect(light).toContain('fill="#e8f0fe"');
+    expect(dark).toContain('fill="#1c2b3a"');
   }, 30_000);
 
   it("skips a queued render once a newer chart arrives for the same id", async () => {
